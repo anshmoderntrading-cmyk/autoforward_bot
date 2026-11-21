@@ -2,13 +2,18 @@
 # pip install "python-telegram-bot==21.*"
 # Run:  BOT_TOKEN=xxxx python autoforward_bot.py
 
-import json, os
+import io, json, os
 from telegram import Update, ReplyKeyboardMarkup, MessageOriginChannel
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
 TOKEN = os.getenv("BOT_TOKEN")
 DB = "links.json"
 MODE = os.getenv("MODE", "copy")   # "copy" = bina 'Forwarded from' tag | "forward" = tag ke saath
+# OWNER_ID = aapki Telegram user ID. Bot links ki backup file aapke chat me pin karke rakhta hai,
+# aur restart ke baad wahi se wapas load karta hai — free hosting par bhi link nahi mitte.
+OWNER_ID = int(os.getenv("OWNER_ID") or 0)
+BACKUP_NAME = "links_backup.json"
+CACHE = None   # memory me links
 
 KB = ReplyKeyboardMarkup([["My Channels", "Add Channel"]], resize_keyboard=True)
 
@@ -24,21 +29,60 @@ def env_links():
 
 
 def load():
-    try:
-        with open(DB) as f:
-            data = json.load(f)
-    except Exception:
-        data = []
-    have = {(l["from_id"], l["to_id"]) for l in data}
-    return data + [l for l in env_links() if (l["from_id"], l["to_id"]) not in have]
+    global CACHE
+    if CACHE is None:
+        try:
+            with open(DB) as f:
+                CACHE = json.load(f)
+        except Exception:
+            CACHE = []
+    have = {(l["from_id"], l["to_id"]) for l in CACHE}
+    return CACHE + [l for l in env_links() if (l["from_id"], l["to_id"]) not in have]
 
 
-def save(data):
+async def save(bot, data):
+    """File me likho + OWNER ke chat me backup pin karo."""
+    global CACHE
+    CACHE = [l for l in data if l["owner"] != 0]   # env wale links backup me nahi
     with open(DB, "w") as f:
-        json.dump(data, f, indent=2)
+        json.dump(CACHE, f, indent=2)
+    if not OWNER_ID:
+        return
+    try:
+        old = (await bot.get_chat(OWNER_ID)).pinned_message
+        buf = io.BytesIO(json.dumps(CACHE, indent=2).encode())
+        msg = await bot.send_document(OWNER_ID, buf, filename=BACKUP_NAME,
+                                      caption="🔒 Links backup — ise delete/unpin mat karna.",
+                                      disable_notification=True)
+        await bot.pin_chat_message(OWNER_ID, msg.message_id, disable_notification=True)
+        if old and old.document and old.document.file_name == BACKUP_NAME:
+            await bot.delete_message(OWNER_ID, old.message_id)
+    except Exception as e:
+        print("Backup fail:", e)
+
+
+async def restore(app):
+    """Startup par pinned backup se links wapas lao."""
+    global CACHE
+    if not OWNER_ID:
+        print("OWNER_ID set nahi hai — backup off.")
+        return
+    try:
+        pm = (await app.bot.get_chat(OWNER_ID)).pinned_message
+        if pm and pm.document and pm.document.file_name == BACKUP_NAME:
+            f = await app.bot.get_file(pm.document.file_id)
+            CACHE = json.loads(bytes(await f.download_as_bytearray()))
+            with open(DB, "w") as fh:
+                json.dump(CACHE, fh, indent=2)
+            print(f"Backup se {len(CACHE)} link load hue.")
+        else:
+            print("Koi backup nahi mila.")
+    except Exception as e:
+        print("Restore fail:", e)
 
 
 async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    print(f"/start from user_id={u.effective_user.id} (@{u.effective_user.username})")
     await u.message.reply_text(
         "Hey! Main ek channel se dusre channel me messages automatic forward karta hoon.",
         reply_markup=KB)
@@ -69,7 +113,7 @@ async def remove(u: Update, c: ContextTypes.DEFAULT_TYPE):
     except Exception:
         return await u.message.reply_text("Use: /remove 1")
     data.remove(target)
-    save(data)
+    await save(c.bot, data)
     await u.message.reply_text("🗑 Link hata diya.")
 
 
@@ -114,12 +158,10 @@ async def on_forward(u: Update, c: ContextTypes.DEFAULT_TYPE):
             "from_id": c.user_data["from_id"], "from_title": c.user_data["from_title"],
             "to_id": chat.id, "to_title": chat.title,
         })
-        save(data)
+        await save(c.bot, data)
         await u.message.reply_text(
-            "✅ Channel was successfully added\n\n"
-            "Free hosting par restart ke baad bhi chale, iske liye Env Var me daalo:\n"
-            f"<code>LINKS={c.user_data['from_id']}:{chat.id}</code>",
-            parse_mode="HTML", reply_markup=KB)
+            f"✅ Channel was successfully added\n\n{c.user_data['from_title']} ➜ {chat.title}",
+            reply_markup=KB)
         c.user_data.clear()
 
 
@@ -138,7 +180,7 @@ async def on_channel_post(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
-    app = Application.builder().token(TOKEN).build()
+    app = Application.builder().token(TOKEN).post_init(restore).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("remove", remove))
     app.add_handler(MessageHandler(filters.Regex("^Add Channel$"), add_channel))
