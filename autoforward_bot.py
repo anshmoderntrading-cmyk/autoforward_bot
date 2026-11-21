@@ -14,6 +14,7 @@ MODE = os.getenv("MODE", "copy")   # "copy" = bina 'Forwarded from' tag | "forwa
 OWNER_ID = int(os.getenv("OWNER_ID") or 0)
 BACKUP_NAME = "links_backup.json"
 CACHE = None   # memory me links
+SEEN = []      # (chat_id, message_id) jo already forward ho chuke — duplicate rokne ke liye
 
 KB = ReplyKeyboardMarkup([["My Channels", "Add Channel"]], resize_keyboard=True)
 
@@ -36,6 +37,10 @@ def load():
                 CACHE = json.load(f)
         except Exception:
             CACHE = []
+    uniq = {}
+    for l in CACHE:                       # purane duplicate links hatao
+        uniq.setdefault((l["from_id"], l["to_id"]), l)
+    CACHE = list(uniq.values())
     have = {(l["from_id"], l["to_id"]) for l in CACHE}
     return CACHE + [l for l in env_links() if (l["from_id"], l["to_id"]) not in have]
 
@@ -153,6 +158,9 @@ async def on_forward(u: Update, c: ContextTypes.DEFAULT_TYPE):
         if chat.id == c.user_data["from_id"]:
             return await u.message.reply_text("Source aur target same nahi ho sakte.")
         data = load()
+        if any(l["from_id"] == c.user_data["from_id"] and l["to_id"] == chat.id for l in data):
+            c.user_data.clear()
+            return await u.message.reply_text("ℹ️ Ye link pehle se juda hua hai.", reply_markup=KB)
         data.append({
             "owner": u.effective_user.id,
             "from_id": c.user_data["from_id"], "from_title": c.user_data["from_title"],
@@ -167,14 +175,22 @@ async def on_forward(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 async def on_channel_post(u: Update, c: ContextTypes.DEFAULT_TYPE):
     post = u.channel_post
+    key = (post.chat.id, post.message_id)
+    if key in SEEN:          # Telegram ne same post dobara bheji (retry) — skip
+        return
+    SEEN.append(key)
+    del SEEN[:-500]
+    done = set()
     for l in load():
-        if l["from_id"] != post.chat.id:
+        if l["from_id"] != post.chat.id or l["to_id"] in done:
             continue
+        done.add(l["to_id"])     # ek target me ek hi baar
         try:
             if MODE == "forward":
                 await c.bot.forward_message(l["to_id"], post.chat.id, post.message_id)
             else:
                 await c.bot.copy_message(l["to_id"], post.chat.id, post.message_id)
+            print(f"Forwarded {key} -> {l['to_id']}")
         except Exception as e:
             print("Forward fail:", l["to_title"], e)
 
