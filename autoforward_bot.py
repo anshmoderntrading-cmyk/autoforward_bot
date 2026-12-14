@@ -2,7 +2,7 @@
 # pip install "python-telegram-bot==21.*"
 # Run:  BOT_TOKEN=xxxx python autoforward_bot.py
 
-import io, json, os
+import asyncio, io, json, os, urllib.request
 from telegram import Update, ReplyKeyboardMarkup, MessageOriginChannel
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
@@ -13,7 +13,12 @@ MODE = os.getenv("MODE", "copy")   # "copy" = bina 'Forwarded from' tag | "forwa
 # aur restart ke baad wahi se wapas load karta hai — free hosting par bhi link nahi mitte.
 OWNER_ID = int(os.getenv("OWNER_ID") or 0)
 BACKUP_NAME = "links_backup.json"
+# Supabase: links yahan permanently save hote hain (Render free hosting har restart par file mita deta hai).
+SB_URL = (os.getenv("SUPABASE_URL") or "").rstrip("/")
+SB_KEY = os.getenv("SUPABASE_KEY") or ""      # publishable/anon key
+AF_SECRET = os.getenv("AF_SECRET") or ""      # bot ki apni chaabi; sirf isi se data padh/likh sakte hain
 CACHE = None   # memory me links
+SB_LOADED = False   # startup par Supabase se load hua ya nahi
 SEEN = []      # (chat_id, message_id) jo already forward ho chuke — duplicate rokne ke liye
 
 KB = ReplyKeyboardMarkup([["My Channels", "Add Channel"]], resize_keyboard=True)
@@ -45,12 +50,41 @@ def load():
     return CACHE + [l for l in env_links() if (l["from_id"], l["to_id"]) not in have]
 
 
+def sb_rpc(fn, payload):
+    """Supabase RPC call (blocking) — asyncio.to_thread se chalao."""
+    req = urllib.request.Request(
+        f"{SB_URL}/rest/v1/rpc/{fn}", data=json.dumps(payload).encode(), method="POST",
+        headers={"apikey": SB_KEY, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        body = r.read()
+    return json.loads(body) if body else None
+
+
+def sb_on():
+    return bool(SB_URL and SB_KEY and AF_SECRET)
+
+
 async def save(bot, data):
-    """File me likho + OWNER ke chat me backup pin karo."""
-    global CACHE
+    """File me likho + Supabase me save karo + OWNER ke chat me backup pin karo."""
+    global CACHE, SB_LOADED
+    if sb_on() and not SB_LOADED:
+        # Startup par load fail hua tha: purane links mitne na paayen, pehle unhe mila lo.
+        try:
+            old = await asyncio.to_thread(sb_rpc, "af_load", {"p_key": AF_SECRET}) or []
+            have = {(l["from_id"], l["to_id"]) for l in data}
+            data = data + [l for l in old if (l["from_id"], l["to_id"]) not in have]
+            SB_LOADED = True
+        except Exception as e:
+            print("Supabase load (save se pehle) fail — abhi sirf local save:", e)
     CACHE = [l for l in data if l["owner"] != 0]   # env wale links backup me nahi
     with open(DB, "w") as f:
         json.dump(CACHE, f, indent=2)
+    if sb_on() and SB_LOADED:
+        try:
+            await asyncio.to_thread(sb_rpc, "af_save", {"p_key": AF_SECRET, "p_data": CACHE})
+            print(f"Supabase me {len(CACHE)} link save hue.")
+        except Exception as e:
+            print("Supabase save fail:", e)
     if not OWNER_ID:
         return
     try:
@@ -67,8 +101,22 @@ async def save(bot, data):
 
 
 async def restore(app):
-    """Startup par pinned backup se links wapas lao."""
-    global CACHE
+    """Startup par Supabase (ya pinned backup) se links wapas lao."""
+    global CACHE, SB_LOADED
+    if sb_on():
+        try:
+            data = await asyncio.to_thread(sb_rpc, "af_load", {"p_key": AF_SECRET})
+            if isinstance(data, list):
+                CACHE = data
+                SB_LOADED = True
+                with open(DB, "w") as fh:
+                    json.dump(CACHE, fh, indent=2)
+                print(f"Supabase se {len(CACHE)} link load hue.")
+                return
+        except Exception as e:
+            print("Supabase load fail:", e)
+    else:
+        print("SUPABASE_URL / SUPABASE_KEY / AF_SECRET set nahi — links restart par mit sakte hain.")
     if not OWNER_ID:
         print("OWNER_ID set nahi hai — backup off.")
         return
